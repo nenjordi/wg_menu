@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
+# SPDX-License-Identifier: GPL-3.0-or-later
 """Qt (PyQt6) front-end to start/stop WireGuard (wg-quick) and other tunnels.
 
 Profiles are read from $XDG_CONFIG_HOME/wg_menu/config.json (normally
