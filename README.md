@@ -33,13 +33,15 @@ pip install PyQt6      # or your distribution's python-pyqt6 package
 python3 wg_menu/wg_menu_gui.py
 ```
 
-To install it as a launcher, put the script somewhere in your `PATH`
-(e.g. `~/.local/bin`) and install the desktop entry:
+To install it for the current user, run:
 
 ```sh
-install -Dm755 wg_menu/wg_menu_gui.py ~/.local/bin/wg_menu_gui.py
-install -Dm644 wg_menu/wg_menu.desktop ~/.local/share/applications/wg_menu.desktop
+./install.sh
 ```
+
+It copies the script to `~/.local/bin`, installs the desktop entry in
+`~/.local/share/applications`, and creates `~/.config/wg_menu/config.json` from the
+example only if it does not already exist (an existing config is never overwritten).
 
 ## Configuration
 
@@ -51,12 +53,7 @@ The config is looked up in this order, and the first file found is used:
 4. Built-in defaults
 
 Changes made in the UI are always saved to (1); files in the working directory are
-never modified. To get started, copy the example:
-
-```sh
-mkdir -p ~/.config/wg_menu
-cp wg_menu/config.example.json ~/.config/wg_menu/config.json
-```
+never modified. `install.sh` creates the initial file from `wg_menu/config.example.json`.
 
 ### Format
 
