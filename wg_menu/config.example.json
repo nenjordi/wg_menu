@@ -1,0 +1,36 @@
+{
+  "settings": {
+    "privilege_command": "pkexec",
+    "terminal_command": ""
+  },
+  "profiles": [
+    {
+      "name": "Full tunnel",
+      "group": "Work",
+      "kind": "wireguard",
+      "interface": "wg-work"
+    },
+    {
+      "name": "Split tunnel",
+      "group": "Work",
+      "kind": "wireguard",
+      "interface": "wg-work-split"
+    },
+    {
+      "name": "Home",
+      "group": "Personal",
+      "kind": "wireguard",
+      "interface": "wg-home",
+      "post_stop": "ip link del wg-home"
+    },
+    {
+      "name": "OpenVPN",
+      "group": "Other",
+      "kind": "command",
+      "start_command": "sudo openvpn --config ~/vpn/client.ovpn",
+      "stop_command": "sudo pkill -x openvpn",
+      "status_command": "pgrep -x openvpn",
+      "in_terminal": true
+    }
+  ]
+}

@@ -1,0 +1,4 @@
+__pycache__/
+*.pyc
+.vscode/
+wg_menu/wg_menu
