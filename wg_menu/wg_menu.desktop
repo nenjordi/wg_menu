@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Tunnel Manager
+GenericName=VPN / WireGuard manager
+Comment=Start and stop WireGuard and other VPN tunnels
+Exec=wg_menu_gui.py
+Icon=network-vpn
+Terminal=false
+Categories=Network;Qt;
+Keywords=wireguard;vpn;tunnel;wg;
+StartupNotify=false

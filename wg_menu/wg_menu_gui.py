@@ -588,6 +588,7 @@ class MainWindow(QMainWindow):
 def main():
     app = QApplication(sys.argv)
     app.setApplicationName(APP_NAME)
+    app.setDesktopFileName(APP_NAME)
     try:
         win = MainWindow()
     except (ValueError, OSError) as e:
