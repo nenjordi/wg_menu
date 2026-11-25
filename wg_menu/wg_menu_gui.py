@@ -2,8 +2,10 @@
 # -*- coding: utf-8 -*-
 """Qt (PyQt6) front-end to start/stop WireGuard (wg-quick) and other tunnels.
 
-Profiles are stored in $XDG_CONFIG_HOME/wg_menu/config.json
-(normally ~/.config/wg_menu/config.json).
+Profiles are read from $XDG_CONFIG_HOME/wg_menu/config.json (normally
+~/.config/wg_menu/config.json); if it does not exist, from ./config.json or
+./config.example.json in the current directory. Changes are always saved to
+the user config file.
 """
 
 import json
@@ -59,21 +61,35 @@ def config_path() -> Path:
     return Path(base) / APP_NAME / "config.json"
 
 
-def load_config() -> dict:
-    path = config_path()
-    try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-    except FileNotFoundError:
+def config_sources() -> list:
+    """Read order: user config dir first, then the current working directory."""
+    cwd = Path.cwd()
+    return [config_path(), cwd / "config.json", cwd / "config.example.json"]
+
+
+def find_config():
+    return next((p for p in config_sources() if p.is_file()), None)
+
+
+def load_config():
+    """Return (config, source_path). source_path is None when using built-in defaults.
+
+    Nothing is written here; the user config is created on the first save.
+    """
+    source = find_config()
+    if source is None:
         data = json.loads(json.dumps(DEFAULT_CONFIG))
-        save_config(data)
-        return data
-    if not isinstance(data, dict):
-        raise ValueError("config root must be an object")
-    data.setdefault("settings", {})
-    data.setdefault("profiles", [])
+    else:
+        data = json.loads(source.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            raise ValueError(f"{source}: config root must be an object")
+    if not isinstance(data.get("settings"), dict):
+        data["settings"] = {}
+    if not isinstance(data.get("profiles"), list):
+        data["profiles"] = []
     for k, v in DEFAULT_CONFIG["settings"].items():
         data["settings"].setdefault(k, v)
-    return data
+    return data, source
 
 
 def save_config(data: dict) -> None:
@@ -270,7 +286,7 @@ class MainWindow(QMainWindow):
         self.resize(780, 560)
         self.procs = set()
         self.status_procs = {}
-        self.config = load_config()
+        self.config, self.config_source = load_config()
 
         self.tree = QTreeWidget()
         self.tree.setColumnCount(3)
@@ -323,6 +339,12 @@ class MainWindow(QMainWindow):
         self.addAction(refresh)
 
         self.populate()
+        if self.config_source is None:
+            self.log.appendPlainText(f"No config found, using defaults. Changes will be saved to {config_path()}")
+        else:
+            self.log.appendPlainText(f"Loaded config: {self.config_source}")
+            if self.config_source != config_path():
+                self.log.appendPlainText(f"Changes will be saved to {config_path()}")
         self.timer = QTimer(self)
         self.timer.timeout.connect(self.refresh_status)
         self.timer.start(3000)
@@ -569,7 +591,7 @@ def main():
     try:
         win = MainWindow()
     except (ValueError, OSError) as e:
-        QMessageBox.critical(None, "Config error", f"Cannot load {config_path()}:\n{e}")
+        QMessageBox.critical(None, "Config error", f"Cannot load config:\n{e}")
         return 1
     win.show()
     return app.exec()
