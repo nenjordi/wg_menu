@@ -11,10 +11,13 @@ the user config file.
 
 import json
 import os
+import re
 import shlex
 import shutil
+import subprocess
 import sys
 import tempfile
+import time
 from pathlib import Path
 
 from PyQt6.QtCore import QProcess, QTimer, Qt
@@ -22,14 +25,19 @@ from PyQt6.QtGui import QAction, QBrush, QColor, QKeySequence
 from PyQt6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
     QHBoxLayout, QLabel, QLineEdit, QMainWindow, QMenu, QMessageBox,
-    QPlainTextEdit, QPushButton, QSplitter, QTreeWidget, QTreeWidgetItem,
-    QVBoxLayout, QWidget,
+    QPlainTextEdit, QPushButton, QSpinBox, QSplitter, QTreeWidget,
+    QTreeWidgetItem, QVBoxLayout, QWidget,
 )
 
 APP_NAME = "wg_menu"
 KIND_WG = "wireguard"
 KIND_CMD = "command"
 KIND_LABELS = {KIND_WG: "WireGuard (wg-quick)", KIND_CMD: "Custom command"}
+
+SWITCH_TIMEOUT_S = 30          # how long a profile may take to go down before a switch aborts
+SUDO_PROMPT_TIMEOUT_S = 120    # how long to wait for the password typed in the terminal
+SUDO_REFRESH_S = 60            # keep-alive interval for the sudo timestamp
+SUDO_RE = re.compile(r"(?:^|[\s;&|(])sudo(?:\s|$)")
 
 TERMINAL_CANDIDATES = [
     "konsole -e", "gnome-terminal --", "xfce4-terminal -x", "alacritty -e",
@@ -42,6 +50,8 @@ DEFAULT_CONFIG = {
         "privilege_command": "pkexec",
         # Empty = auto-detect.
         "terminal_command": "",
+        # Minutes to keep sudo credentials cached for commands that use sudo (0 = off).
+        "sudo_window_minutes": 15,
     },
     "profiles": [
         {"name": "Full tunnel", "group": "Work", "kind": KIND_WG, "interface": "wg-work"},
@@ -156,6 +166,17 @@ def is_interface_up(name: str) -> bool:
     return bool(name) and os.path.exists(f"/sys/class/net/{name}")
 
 
+def sudo_minutes(settings: dict) -> int:
+    try:
+        return max(0, int(settings.get("sudo_window_minutes", 0)))
+    except (TypeError, ValueError):
+        return 0
+
+
+def uses_sudo(cmd: str) -> bool:
+    return SUDO_RE.search(cmd) is not None
+
+
 # ----------------------------------------------------------------- dialogs --
 class ProfileDialog(QDialog):
     def __init__(self, parent, profile: dict, groups: list):
@@ -256,11 +277,20 @@ class SettingsDialog(QDialog):
         self.priv.setPlaceholderText("pkexec  (or: sudo -n, doas, empty = none)")
         self.term = QLineEdit(settings.get("terminal_command", ""))
         self.term.setPlaceholderText("empty = auto-detect, e.g. konsole -e")
+        self.sudo_min = QSpinBox()
+        self.sudo_min.setRange(0, 1440)
+        self.sudo_min.setSuffix(" min")
+        self.sudo_min.setSpecialValueText("off")
+        self.sudo_min.setValue(sudo_minutes(settings))
         form = QFormLayout()
         form.addRow("Privilege command", self.priv)
         form.addRow("Terminal command", self.term)
+        form.addRow("Sudo credential window", self.sudo_min)
         note = QLabel("Privilege command is prepended to WireGuard start/stop commands.\n"
                       "'sudo -n' only works if sudo is configured with NOPASSWD.\n"
+                      "Sudo window: when a command that uses sudo runs, the password is asked once "
+                      "in a terminal and kept cached for this many minutes (sudo -v), then released "
+                      "(sudo -k). Requires sudo to cache per user, not per terminal (tty_tickets off).\n"
                       f"Config file: {config_path()}")
         note.setWordWrap(True)
         buttons = QDialogButtonBox(
@@ -274,7 +304,8 @@ class SettingsDialog(QDialog):
 
     def values(self) -> dict:
         return {"privilege_command": self.priv.text().strip(),
-                "terminal_command": self.term.text().strip()}
+                "terminal_command": self.term.text().strip(),
+                "sudo_window_minutes": self.sudo_min.value()}
 
 
 # ------------------------------------------------------------- main window --
@@ -286,7 +317,12 @@ class MainWindow(QMainWindow):
         self.setWindowTitle("Tunnel Manager")
         self.resize(780, 560)
         self.procs = set()
-        self.status_procs = {}
+        self.status_procs = set()
+        self.switching = False
+        self.sudo_until = None           # time.monotonic() deadline of the sudo window
+        self.sudo_timer = QTimer(self)
+        self.sudo_timer.setSingleShot(True)
+        self.sudo_timer.timeout.connect(self._sudo_tick)
         self.config, self.config_source = load_config()
 
         self.tree = QTreeWidget()
@@ -307,18 +343,20 @@ class MainWindow(QMainWindow):
         for key, label, slot in [
             ("start", "Start", lambda: self.run_action("start")),
             ("stop", "Stop", lambda: self.run_action("stop")),
+            ("switch", "Switch to", lambda: self.switch_to()),
             ("details", "Details", lambda: self.run_action("details")),
             ("add", "Add…", self.add_profile),
             ("edit", "Edit…", self.edit_profile),
             ("delete", "Delete", self.delete_profile),
             ("wg", "wg show", self.wg_show),
+            ("sudo", "Catch sudo", lambda: self.catch_sudo()),
             ("settings", "Settings…", self.open_settings),
         ]:
             b = QPushButton(label)
             b.clicked.connect(slot)
             self.btn[key] = b
             bar.addWidget(b)
-            if key in ("details", "delete"):
+            if key in ("switch", "details", "delete"):
                 bar.addSpacing(12)
         bar.addStretch(1)
 
@@ -398,6 +436,9 @@ class MainWindow(QMainWindow):
         settings = self.config["settings"]
         for key in ("start", "stop", "details"):
             self.btn[key].setEnabled(p is not None and build_command(settings, p, key) is not None)
+        self.btn["switch"].setEnabled(
+            p is not None and not self.switching and build_command(settings, p, "start") is not None)
+        self.btn["sudo"].setEnabled(sudo_minutes(settings) > 0)
         self.btn["edit"].setEnabled(p is not None)
         self.btn["delete"].setEnabled(p is not None)
 
@@ -424,22 +465,40 @@ class MainWindow(QMainWindow):
             else:
                 self.set_status(item, None)
 
+    def _probe(self, p, callback):
+        """Call callback(active) with True/False, or None when the profile has no status check."""
+        if p.get("kind") == KIND_WG:
+            callback(is_interface_up(p.get("interface", "")))
+            return
+        if not p.get("status_command"):
+            callback(None)
+            return
+        proc = QProcess(self)
+        finished = []
+
+        def done(code, _status=None):
+            if finished:
+                return
+            finished.append(True)
+            proc.deleteLater()
+            callback(code == 0)
+
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(lambda _e: done(1))
+        proc.start("/bin/sh", ["-c", p["status_command"]])
+
     def _check_custom(self, idx, item, p):
         if idx in self.status_procs:
             return
-        proc = QProcess(self)
-        self.status_procs[idx] = proc
+        self.status_procs.add(idx)
 
-        def done(code, _status):
-            self.status_procs.pop(idx, None)
-            proc.deleteLater()
+        def done(active):
+            self.status_procs.discard(idx)
             for it in self._items():
                 if it.data(0, self.PROFILE_ROLE) == idx:
-                    self.set_status(it, code == 0)
+                    self.set_status(it, active)
 
-        proc.finished.connect(done)
-        proc.errorOccurred.connect(lambda _e: done(1, None))
-        proc.start("/bin/sh", ["-c", p["status_command"]])
+        self._probe(p, done)
 
     # -- actions
     def toggle(self):
@@ -450,35 +509,66 @@ class MainWindow(QMainWindow):
         active = item.text(2).startswith("●")
         self.run_action("stop" if active else "start")
 
-    def run_action(self, action):
-        p = self.current_profile()
-        if p is None:
+    def _label(self, p) -> str:
+        return f"{p.get('group')} / {p['name']}"
+
+    def run_action(self, action, idx=None, on_done=None):
+        """Run start/stop/details for a profile (default: the selected one).
+
+        on_done(ok) is called exactly once. For terminal commands it is called as
+        soon as the terminal is launched, since their completion cannot be observed.
+        """
+        if idx is None:
+            idx = self.current_index()
+        if idx is None:
+            if on_done:
+                on_done(False)
             return
+        p = self.profiles()[idx]
+        label = f"{self._label(p)}: {action}"
         built = build_command(self.config["settings"], p, action)
         if built is None:
+            self.log.appendPlainText(f"$ {label}\n  no '{action}' command configured")
+            if on_done:
+                on_done(False)
             return
         cmd, in_terminal = built
-        label = f"{p.get('group')} / {p['name']}: {action}"
         if in_terminal:
             term = find_terminal(self.config["settings"])
             if term is None:
                 QMessageBox.warning(self, "Terminal", "No terminal emulator found. "
                                     "Set one in Settings (e.g. 'konsole -e').")
+                if on_done:
+                    on_done(False)
                 return
             script = f"{cmd}; echo; echo '[Press Enter to close]'; read _"
             self.log.appendPlainText(f"$ {label} (terminal)\n  {cmd}")
-            if not QProcess.startDetached(term[0], term[1:] + ["sh", "-c", script]):
+            ok = QProcess.startDetached(term[0], term[1:] + ["sh", "-c", script])
+            if not ok:
                 self.log.appendPlainText("  failed to launch terminal")
             QTimer.singleShot(3000, self.refresh_status)
+            if on_done:
+                on_done(ok)
             return
-        self._run_captured(label, cmd)
 
-    def _run_captured(self, label, cmd, on_output=None):
+        finish = (lambda code: on_done(code == 0)) if on_done else None
+        if uses_sudo(cmd) and sudo_minutes(self.config["settings"]) > 0 and not self._sudo_active():
+            self.catch_sudo(lambda _ok: self._run_captured(label, cmd, on_finish=finish))
+        else:
+            self._run_captured(label, cmd, on_finish=finish)
+
+    def _run_captured(self, label, cmd, on_output=None, on_finish=None):
         self.log.appendPlainText(f"$ {label}\n  {cmd}")
         proc = QProcess(self)
         proc.setProcessChannelMode(QProcess.ProcessChannelMode.MergedChannels)
         self.procs.add(proc)
         buf = []
+        reported = []
+
+        def report(code):
+            if on_finish is not None and not reported:
+                reported.append(True)
+                on_finish(code)
 
         def read():
             text = bytes(proc.readAllStandardOutput()).decode(errors="replace")
@@ -495,14 +585,226 @@ class MainWindow(QMainWindow):
             self.procs.discard(proc)
             proc.deleteLater()
             self.refresh_status()
+            report(code)
 
         def failed(_err):
             self.log.appendPlainText(f"  → could not run: {proc.errorString()}")
+            report(1)
+            self.procs.discard(proc)
 
         proc.readyReadStandardOutput.connect(read)
         proc.finished.connect(done)
         proc.errorOccurred.connect(failed)
         proc.start("/bin/sh", ["-c", cmd])
+
+    # -- switching between profiles
+    def switch_to(self):
+        idx = self.current_index()
+        if idx is None or self.switching:
+            return
+        self.switching = True
+        self._update_buttons()
+        self.log.appendPlainText(f"=== switch to {self._label(self.profiles()[idx])} ===")
+        self._probe_all(lambda states: self._switch_plan(idx, states))
+
+    def _probe_all(self, callback):
+        states = {}
+        indices = list(range(len(self.profiles())))
+
+        def collect(i, active):
+            states[i] = active
+            if len(states) == len(indices):
+                callback(states)
+
+        if not indices:
+            callback(states)
+        for i in indices:
+            self._probe(self.profiles()[i], lambda active, i=i: collect(i, active))
+
+    def _switch_plan(self, idx, states):
+        settings = self.config["settings"]
+        profiles = self.profiles()
+        for i in sorted(states):
+            if i != idx and states[i] is None:
+                self.log.appendPlainText(f"  {self._label(profiles[i])}: no status check, not stopped")
+        to_stop = [i for i in sorted(states) if i != idx and states[i]]
+        steps = [("stop", i) for i in to_stop]
+        if states.get(idx) is not True:
+            steps.append(("start", idx))
+        if not steps:
+            self.log.appendPlainText("  selected profile is already the only active one")
+            self._switch_finish(True)
+            return
+        for action, i in steps:
+            if build_command(settings, profiles[i], action) is None:
+                self.log.appendPlainText(
+                    f"  cannot switch: {self._label(profiles[i])} has no '{action}' command")
+                self._switch_finish(False)
+                return
+        self._run_switch_steps(steps)
+
+    def _run_switch_steps(self, steps):
+        if not steps:
+            self._switch_finish(True)
+            return
+        (action, i), rest = steps[0], steps[1:]
+
+        def next_step(ok):
+            if ok:
+                self._run_switch_steps(rest)
+            else:
+                self._switch_finish(False)
+
+        if action == "stop":
+            self.run_action("stop", i, on_done=lambda ok: self._await_state(i, False, next_step)
+                            if ok else next_step(False))
+        else:
+            self.run_action("start", i, on_done=next_step)
+
+    def _await_state(self, i, want_active, then):
+        """Poll the profile until its state matches want_active, then call then(ok)."""
+        deadline = time.monotonic() + SWITCH_TIMEOUT_S
+
+        def check():
+            self._probe(self.profiles()[i], on_state)
+
+        def on_state(active):
+            if active is None or active == want_active:
+                then(True)
+            elif time.monotonic() >= deadline:
+                self.log.appendPlainText(
+                    f"  → {self._label(self.profiles()[i])} did not reach the expected state "
+                    f"within {SWITCH_TIMEOUT_S} s")
+                then(False)
+            else:
+                QTimer.singleShot(1000, check)
+
+        check()
+
+    def _switch_finish(self, ok):
+        self.switching = False
+        self.log.appendPlainText("  → switch done" if ok else "  → switch aborted")
+        self._update_buttons()
+        self.refresh_status()
+
+    # -- sudo credential window
+    def _sudo_active(self) -> bool:
+        return self.sudo_until is not None and time.monotonic() < self.sudo_until
+
+    def _sudo_quiet(self, args, callback):
+        """Run sudo without a terminal and report callback(ok). Never prompts for a password."""
+        proc = QProcess(self)
+        self.procs.add(proc)
+        finished = []
+
+        def done(code, _status=None):
+            if finished:
+                return
+            finished.append(True)
+            self.procs.discard(proc)
+            proc.deleteLater()
+            callback(code == 0)
+
+        proc.finished.connect(done)
+        proc.errorOccurred.connect(lambda _e: done(1))
+        proc.start("sudo", args)
+
+    def catch_sudo(self, callback=None):
+        """Cache sudo credentials for the configured window, asking for the password once if needed.
+
+        callback(ok) is called when done, if given.
+        """
+        def finish(ok):
+            if callback is not None:
+                callback(ok)
+
+        minutes = sudo_minutes(self.config["settings"])
+        if minutes <= 0:
+            self.log.appendPlainText("sudo window is off (set 'Sudo credential window' in Settings)")
+            finish(False)
+            return
+
+        def cached(ok):
+            if ok:
+                self._open_sudo_window(minutes)
+                finish(True)
+            else:
+                self._prompt_sudo(minutes, finish)
+
+        self._sudo_quiet(["-n", "-v"], cached)
+
+    def _prompt_sudo(self, minutes, finish):
+        term = find_terminal(self.config["settings"])
+        if term is None:
+            self.log.appendPlainText("  sudo: no terminal to type the password in (set one in Settings)")
+            finish(False)
+            return
+        script = "sudo -v || { echo; echo 'sudo authentication failed'; read _; }"
+        self.log.appendPlainText("$ sudo -v (terminal): type your password in the terminal window")
+        if not QProcess.startDetached(term[0], term[1:] + ["sh", "-c", script]):
+            self.log.appendPlainText("  failed to launch terminal")
+            finish(False)
+            return
+        deadline = time.monotonic() + SUDO_PROMPT_TIMEOUT_S
+
+        def poll():
+            def cached(ok):
+                if ok:
+                    self._open_sudo_window(minutes)
+                    finish(True)
+                elif time.monotonic() >= deadline:
+                    self.log.appendPlainText(
+                        f"  sudo credentials not caught within {SUDO_PROMPT_TIMEOUT_S} s")
+                    finish(False)
+                else:
+                    QTimer.singleShot(2000, poll)
+
+            self._sudo_quiet(["-n", "-v"], cached)
+
+        QTimer.singleShot(2000, poll)
+
+    def _open_sudo_window(self, minutes):
+        self.sudo_until = time.monotonic() + minutes * 60
+        ends = time.strftime("%H:%M", time.localtime(time.time() + minutes * 60))
+        self.statusBar().showMessage(f"sudo credentials cached until {ends}")
+        self.log.appendPlainText(f"  sudo credentials cached for {minutes} min (until {ends})")
+        self._schedule_sudo_tick()
+
+    def _schedule_sudo_tick(self):
+        remaining = self.sudo_until - time.monotonic()
+        self.sudo_timer.start(int(max(0.0, min(SUDO_REFRESH_S, remaining)) * 1000))
+
+    def _sudo_tick(self):
+        if not self._sudo_active():
+            self._close_sudo_window("sudo window ended, credentials released")
+            return
+        self._sudo_quiet(["-n", "-v"], self._sudo_refreshed)
+
+    def _sudo_refreshed(self, ok):
+        if self.sudo_until is None:
+            return
+        if ok:
+            self._schedule_sudo_tick()
+        else:
+            self._close_sudo_window("sudo credentials expired, window closed", revoke=False)
+
+    def _close_sudo_window(self, reason, revoke=True):
+        self.sudo_timer.stop()
+        self.sudo_until = None
+        self.statusBar().clearMessage()
+        self.log.appendPlainText(f"  {reason}")
+        if revoke:
+            self._sudo_quiet(["-k"], lambda _ok: None)
+
+    def closeEvent(self, event):
+        if self.sudo_until is not None:
+            self.sudo_timer.stop()
+            self.sudo_until = None
+            try:
+                subprocess.run(["sudo", "-k"], stdin=subprocess.DEVNULL, timeout=5, check=False)
+            except (OSError, subprocess.SubprocessError):
+                pass
+        super().closeEvent(event)
 
     def wg_show(self):
         cmd = root_wrap(self.config["settings"], "wg show")
@@ -580,6 +882,9 @@ class MainWindow(QMainWindow):
             a = menu.addAction(label)
             a.setEnabled(self.btn[key].isEnabled())
             a.triggered.connect(lambda _=False, k=key: self.run_action(k))
+        a = menu.addAction("Switch to this profile")
+        a.setEnabled(self.btn["switch"].isEnabled())
+        a.triggered.connect(lambda _=False: self.switch_to())
         menu.addSeparator()
         menu.addAction("Edit…", self.edit_profile)
         menu.addAction("Delete", self.delete_profile)

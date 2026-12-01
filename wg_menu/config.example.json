@@ -1,7 +1,8 @@
 {
   "settings": {
     "privilege_command": "pkexec",
-    "terminal_command": ""
+    "terminal_command": "",
+    "sudo_window_minutes": 15
   },
   "profiles": [
     {
